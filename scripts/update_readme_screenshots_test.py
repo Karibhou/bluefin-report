@@ -25,6 +25,7 @@ ASSETS = {
 }
 BOT_BRANCH = "automation/readme-screenshots"
 BOT_LOGIN = "mergeraptor[bot]"
+BOT_EMAIL = "123+mergeraptor[bot]@users.noreply.github.com"
 ROOT = "repos/owner/report"
 
 
@@ -38,7 +39,7 @@ class ScreenshotUpdateTests(unittest.TestCase):
         self.repository.mkdir()
         self.git("init", "--initial-branch=main")
         self.git("config", "user.name", BOT_LOGIN)
-        self.git("config", "user.email", "123+mergeraptor[bot]@users.noreply.github.com")
+        self.git("config", "user.email", BOT_EMAIL)
         self.initial_assets = self.asset_contents(b"initial")
         initial_tree = self.make_tree(None, {**self.initial_assets, "README.md": b"original README\n"})
         self.source = self.commit(initial_tree, [])
@@ -88,9 +89,9 @@ class ScreenshotUpdateTests(unittest.TestCase):
             return self.git("write-tree", environment=environment)
 
     def commit(self, tree, parents, human=False):
-        environment = None
-        if human:
-            environment = {**os.environ, "GIT_AUTHOR_NAME": "Human", "GIT_AUTHOR_EMAIL": "human@example.invalid"}
+        # An exported GIT_AUTHOR_NAME outranks the repository's user.name, so always set the author.
+        name, email = ("Human", "human@example.invalid") if human else (BOT_LOGIN, BOT_EMAIL)
+        environment = {**os.environ, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email}
         arguments = ["commit-tree", tree]
         for parent in parents:
             arguments += ["-p", parent]
@@ -217,6 +218,11 @@ class ScreenshotUpdateTests(unittest.TestCase):
                 self.assertLessEqual({entry["path"] for entry in data["tree"]}, set(ASSETS.values()))
             if "/git/refs/heads/" in path:
                 self.assertEqual(data["force"], False)
+
+    def test_bot_commits_ignore_an_exported_git_author(self):
+        with patch.dict(os.environ, {"GIT_AUTHOR_NAME": "Developer", "GIT_AUTHOR_EMAIL": "developer@example.invalid"}):
+            commit = self.advance("main", {"README.md": b"new documentation\n"})
+        self.assertEqual(self.git("show", "-s", "--format=%an <%ae>", commit), f"{BOT_LOGIN} <{BOT_EMAIL}>")
 
     def test_new_pr_writes_only_fixed_assets_and_never_default_branch(self):
         updater.main()
