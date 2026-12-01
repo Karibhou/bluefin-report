@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/jpeg"
-	"image/png"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,11 +14,13 @@ import (
 )
 
 type fake struct {
-	calls []string
-	stdin []string
-	fail  map[string]bool   // keyed by "gh sub" or "api gists|issues|comments|user"
-	errs  map[string]string // stderr for a failing key; default "boom"
-	out   map[string]string
+	calls      []string
+	stdin      []string
+	fail       map[string]bool   // keyed by "gh sub" or "api gists|issues|comments|user"
+	failOnCall map[string]int    // 1-based call count of key k to fail on
+	seen       map[string]int    // call count per key k
+	errs       map[string]string // stderr for a failing key; default "boom"
+	out        map[string]string
 }
 
 const create = "api --method POST repos/projectbluefin/dakota/issues"
@@ -49,7 +48,11 @@ func (f *fake) exec(_ context.Context, in []byte, args ...string) ([]byte, []byt
 			k = "api " + strings.SplitN(p, "?", 2)[0]
 		}
 	}
-	if f.fail[k] {
+	if f.seen == nil {
+		f.seen = map[string]int{}
+	}
+	f.seen[k]++
+	if f.fail[k] || f.failOnCall[k] == f.seen[k] {
 		if e, ok := f.errs[k]; ok {
 			return nil, []byte(e), errors.New("exit 1")
 		}
@@ -113,7 +116,6 @@ func TestRoute(t *testing.T) {
 	for _, repo := range []string{"tuna-os/bootc-installer", "tuna-os/compass", "ublue-os/bluefin", "projectbluefin/chairlift"} {
 		f := newFake()
 		f.out["api --method POST repos/"+repo+"/issues"] = "https://github.com/" + repo + "/issues/1\n"
-		f.out["issue artifact create 1 --body-file - --name systemd-report.json -R "+repo] = "\n"
 		d := Draft{Repo: repo, Title: "t", Body: "b", Attachment: []byte("{}"), Area: "installer"}
 		if _, err := Submit(context.Background(), f.exec, t.TempDir(), d); err != nil {
 			t.Errorf("Submit to allowed repo %s failed: %v", repo, err)
@@ -123,30 +125,33 @@ func TestRoute(t *testing.T) {
 			if strings.Contains(createCall, "labels[]") || strings.Contains(createCall, "type=Bug") {
 				t.Errorf("non-Prow repo %s received Prow labels in create call: %s", repo, createCall)
 			}
-			if f.count("issue comment") != 0 {
-				t.Errorf("non-Prow repo %s posted Prow slash-command comment", repo)
+			if f.count("issue comment") != 1 {
+				t.Errorf("non-Prow repo %s expected only 1 report comment, got %v", repo, f.calls)
 			}
 		}
 	}
 }
-
-const artifact = "issue artifact create 7 --body-file - --name systemd-report.json -R projectbluefin/dakota"
 
 func TestSuccess(t *testing.T) {
 	f, dir := newFake(), t.TempDir()
 	d := draft
 	d.ReportID = NewReportID()
 	r, err := Submit(context.Background(), f.exec, dir, d)
-	if err != nil || r.GistURL != "" || !strings.HasSuffix(r.IssueURL, "/issues/7") {
+	if err != nil || r.GistURL != "https://gist.github.com/abc" || !strings.HasSuffix(r.IssueURL, "/issues/7") {
 		t.Fatal(r, err)
 	}
-	if f.count("gist") != 0 || f.count(create) != 1 || f.count("issue artifact list") != 0 || f.count(artifact) != 1 {
+	if f.count("gist create --public --desc bluefin-report "+d.ReportID+" --filename systemd-report.json -") != 1 ||
+		f.count("issue artifact") != 0 || f.count(create) != 1 || f.count("issue comment") != 1 {
 		t.Fatal(f.calls)
 	}
-	if in := f.in(artifact); in != "```json\n{}\n```\n" || !strings.HasPrefix(in, "```json\n") || !strings.HasSuffix(in, "\n```\n") {
-		t.Fatalf("artifact is not fenced JSON: %q", in)
+	if in := f.in("gist create"); in != "{}" {
+		t.Fatalf("gist payload unexpected: %q", in)
 	}
-	if b := f.in(create); !strings.Contains(b, "Full report: `systemd-report.json`, attached to this issue (or linked in a comment below)") ||
+	link := "Full report: https://gist.github.com/abc\n<!-- bluefin-report-id: " + d.ReportID + " -->"
+	if f.in("issue comment") != link {
+		t.Fatalf("link comment unexpected: %q", f.in("issue comment"))
+	}
+	if b := f.in(create); !strings.Contains(b, "Full report: `systemd-report.json`, linked in a comment below") ||
 		!strings.Contains(b, "<!-- bluefin-report-id: "+d.ReportID+" -->") || !strings.Contains(b, "<!-- hive-queue: 3-human-queue -->") || strings.Contains(b, "gist") {
 		t.Fatalf("issue body: %q", b)
 	}
@@ -157,7 +162,7 @@ func TestSuccess(t *testing.T) {
 	if err != nil || s.Draft.Attachment != nil || s.Draft.Body != "" || s.IssueURL == "" {
 		t.Fatalf("published draft still holds the payload or lost its URL: %+v %v", s, err)
 	}
-	if r2, err := Submit(context.Background(), f.exec, dir, d); err != nil || r2 != r || f.count(create) != 1 || f.count(artifact) != 1 {
+	if r2, err := Submit(context.Background(), f.exec, dir, d); err != nil || r2 != r || f.count(create) != 1 || f.count("gist create") != 1 || f.count("issue comment") != 1 {
 		t.Fatal("re-submit of a published report must return the stored result", r2, err, f.calls)
 	}
 }
@@ -207,139 +212,12 @@ func TestSubmitRejectsChangedDraftOnRetry(t *testing.T) {
 				t.Fatal("changed retry modified saved state", err)
 			}
 			// The unchanged consented draft can still resolve the uncertain issue
-			// write and attach its report through the current artifact workflow.
+			// write and attach its report comment.
 			r, err := Submit(context.Background(), f.exec, dir, d)
-			if err != nil || r.IssueURL == "" || f.count("gist create") != 0 || f.count(create) != 2 || f.count(artifact) != 1 {
+			if err != nil || r.IssueURL == "" || f.count("gist create") != 1 || f.count("issue artifact") != 0 || f.count(create) != 2 {
 				t.Fatal("unchanged retry failed", r, err, f.calls)
 			}
 		})
-	}
-}
-
-func TestSubmitRejectsChangedScreenshotsOnRetry(t *testing.T) {
-	for _, mode := range []Mode{NewIssue, Confirm} {
-		for _, name := range []string{"added", "removed", "reordered", "renamed", "replaced", "edited in place"} {
-			t.Run(fmt.Sprintf("%d/%s", mode, name), func(t *testing.T) {
-				f, dir := newFake(), t.TempDir()
-				d := draft
-				d.ReportID, d.Mode, d.IssueRef = NewReportID(), mode, "3"
-				d.Screenshots = shots(t, 2, ".png", 10)
-				f.fail["artifact create"] = true
-				if _, err := Submit(context.Background(), f.exec, dir, d); err == nil {
-					t.Fatal("want artifact failure after the issue is known")
-				}
-				path := filepath.Join(dir, d.ReportID, "state.json")
-				before, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				changed := d
-				changed.Screenshots = slices.Clone(d.Screenshots)
-				switch name {
-				case "added":
-					changed.Screenshots = append(changed.Screenshots, shots(t, 1, ".png", 10)...)
-				case "removed":
-					changed.Screenshots = changed.Screenshots[:1]
-				case "reordered":
-					slices.Reverse(changed.Screenshots)
-				case "renamed":
-					data, err := os.ReadFile(changed.Screenshots[0])
-					if err != nil {
-						t.Fatal(err)
-					}
-					changed.Screenshots[0] = filepath.Join(t.TempDir(), "renamed.png")
-					if err := os.WriteFile(changed.Screenshots[0], data, 0o600); err != nil {
-						t.Fatal(err)
-					}
-				case "replaced", "edited in place":
-					if name == "replaced" {
-						changed.Screenshots[0] = filepath.Join(t.TempDir(), "s.png")
-					}
-					var b bytes.Buffer
-					img := image.NewGray(image.Rect(0, 0, 2, 2))
-					if err := png.Encode(&b, img); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(changed.Screenshots[0], b.Bytes(), 0o600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				calls := len(f.calls)
-				if _, err := Submit(context.Background(), f.exec, dir, changed); err == nil {
-					t.Fatal("changed screenshots must not publish the saved payload")
-				}
-				if len(f.calls) != calls {
-					t.Fatal("changed retry caused remote work", f.calls[calls:])
-				}
-				after, err := os.ReadFile(path)
-				if err != nil || !bytes.Equal(before, after) {
-					t.Fatal("changed retry modified saved state", err)
-				}
-				// Explicit Resume still uses the original, private draft copies.
-				f.fail["artifact create"] = false
-				if _, err := Resume(context.Background(), f.exec, dir, d.ReportID); err != nil {
-					t.Fatal("explicit resume failed", err, f.calls)
-				}
-				comments := 0
-				if mode == Confirm {
-					comments = 1
-				}
-				shotUploads := 0
-				for _, c := range f.calls {
-					if strings.HasPrefix(c, "issue artifact create") && strings.Contains(c, "--name screenshots") {
-						shotUploads++
-					}
-				}
-				if f.count("issue artifact create") != 3 || shotUploads != 1 || f.count("issue comment") != comments ||
-					slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "issue comment") && strings.Contains(c, "--attach") }) {
-					t.Fatal("resume duplicated or lost report uploads", f.calls)
-				}
-				if p, err := Pending(dir); err != nil || len(p) != 0 {
-					t.Fatal("resume did not publish", p, err)
-				}
-			})
-		}
-	}
-}
-
-func TestSubmitRetriesUnchangedScreenshots(t *testing.T) {
-	for _, ext := range []string{".png", ".jpg", ".gif"} {
-		for _, savedPaths := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/saved=%t", ext, savedPaths), func(t *testing.T) {
-				f, dir := newFake(), t.TempDir()
-				d := draft
-				d.ReportID = NewReportID()
-				// Equal basenames exercise the same collision handling on retry.
-				d.Screenshots = append(shots(t, 1, ext, 10), shots(t, 1, ext, 10)...)
-				f.fail["artifact create"] = true
-				if _, err := Submit(context.Background(), f.exec, dir, d); err == nil {
-					t.Fatal("want artifact failure")
-				}
-				if savedPaths {
-					s, err := load(filepath.Join(dir, d.ReportID, "state.json"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					d = s.Draft
-				}
-				f.fail["artifact create"] = false
-				r, err := Submit(context.Background(), f.exec, dir, d)
-				if err != nil || r.IssueURL == "" || f.count(create) != 1 || f.count("issue comment") != 0 ||
-					f.count("issue artifact create 7 --body-file - --name screenshots.md -R projectbluefin/dakota --attach") != 1 {
-					t.Fatal("unchanged retry failed", r, err, f.calls)
-				}
-				// Published retries need neither originals nor the deleted draft copies.
-				for _, p := range d.Screenshots {
-					if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-						t.Fatal(err)
-					}
-				}
-				calls := len(f.calls)
-				if again, err := Submit(context.Background(), f.exec, dir, d); err != nil || again != r || len(f.calls) != calls {
-					t.Fatal("published retry was not idempotent", again, err, f.calls[calls:])
-				}
-			})
-		}
 	}
 }
 
@@ -431,13 +309,13 @@ func TestUncertainResume(t *testing.T) {
 			t.Fatal(err)
 		}
 		creates := f.count(create)
-		if found && (creates != 1 || !strings.HasSuffix(r.IssueURL, "/9") || f.count("issue artifact create 9 ") != 1) {
+		if found && (creates != 1 || !strings.HasSuffix(r.IssueURL, "/9") || f.count("issue comment --repo projectbluefin/dakota --body-file - -- 9") != 1) {
 			t.Fatal("found: ", f.calls, r)
 		}
-		if !found && (creates != 2 || !strings.HasSuffix(r.IssueURL, "/7") || f.count(artifact) != 1) {
+		if !found && (creates != 2 || !strings.HasSuffix(r.IssueURL, "/7") || f.count("issue comment --repo projectbluefin/dakota --body-file - -- 7") != 1) {
 			t.Fatal("not found: ", f.calls, r)
 		}
-		if f.count("gist") != 0 || f.count("api --paginate gists") != 0 || r.GistURL != "" {
+		if f.count("gist create") != 1 || f.count("issue artifact") != 0 || f.count("api --paginate gists") != 0 || r.GistURL != "https://gist.github.com/abc" {
 			t.Fatal(f.calls, r)
 		}
 		if f.count("api --paginate repos/projectbluefin/dakota/issues?creator=me&state=all&per_page=100&since=") != 1 {
@@ -446,25 +324,26 @@ func TestUncertainResume(t *testing.T) {
 	}
 }
 
-func TestResumeAfterCrashBeforeArtifact(t *testing.T) {
+func TestResumeAfterCrashBeforeGist(t *testing.T) {
 	for _, exists := range []bool{false, true} {
 		f, dir := newFake(), t.TempDir()
-		if err := save(dir, &Saved{ReportID: "r1", Stage: LabelsDone, Draft: draft, IssueURL: "https://github.com/projectbluefin/dakota/issues/7"}); err != nil {
+		stage := LabelsDone
+		if exists {
+			stage = GistPending
+		}
+		if err := save(dir, &Saved{ReportID: "r1", Stage: stage, Draft: draft, IssueURL: "https://github.com/projectbluefin/dakota/issues/7"}); err != nil {
 			t.Fatal(err)
 		}
-		f.out["artifact list"] = "other.txt\n"
 		if exists {
-			f.out["artifact list"] = "other.txt\nsystemd-report.json\n"
+			f.fail["gist create"] = true
+			f.out["api gists"] = "https://gist.github.com/abc\n"
 		}
-		if _, err := Resume(context.Background(), f.exec, dir, "r1"); err != nil {
-			t.Fatal(err)
+		r, err := Resume(context.Background(), f.exec, dir, "r1")
+		if err != nil {
+			t.Fatal(exists, err)
 		}
-		want := 1
-		if exists {
-			want = 0
-		}
-		if f.count(create) != 0 || f.count("issue artifact list 7 -R projectbluefin/dakota") != 1 || f.count(artifact) != want || f.count("gist") != 0 {
-			t.Fatal(exists, f.calls)
+		if f.count(create) != 0 || f.count("issue comment") != 1 || f.count("issue artifact") != 0 || r.GistURL != "https://gist.github.com/abc" {
+			t.Fatal(exists, f.calls, r)
 		}
 		if p, _ := Pending(dir); len(p) != 0 {
 			t.Fatal(p)
@@ -512,12 +391,17 @@ func TestPrinterAppDestinations(t *testing.T) {
 func TestConfirmWithReport(t *testing.T) {
 	f, dir := newFake(), t.TempDir()
 	d := Draft{ReportID: "abc", Mode: Confirm, Repo: "projectbluefin/dakota", Body: "Same problem here.", IssueRef: "3", Attachment: []byte("{}")}
-	if _, err := Submit(context.Background(), f.exec, dir, d); err != nil {
+	r, err := Submit(context.Background(), f.exec, dir, d)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if f.count("issue artifact") != 0 || f.count("issue comment") != 1 || f.count("gist create --public --desc bluefin-report abc --filename systemd-report-abc.json -") != 1 ||
+		r.GistURL != "https://gist.github.com/abc" {
+		t.Fatal(f.calls, r)
+	}
 	body := f.in("issue comment")
-	if f.count("issue artifact create 3 --body-file - --name systemd-report-abc.json") != 1 || f.count("issue comment") != 1 || f.count("gist") != 0 ||
-		!strings.Contains(body, "`systemd-report-abc.json`, attached to this issue") || !strings.Contains(body, "<!-- bluefin-report-id: abc -->") ||
+	if !strings.Contains(body, "Full report: https://gist.github.com/abc") ||
+		!strings.Contains(body, "<!-- bluefin-report-id: abc -->") ||
 		!strings.Contains(body, "<!-- bluefin-report-confirm -->") {
 		t.Fatal(f.calls, body)
 	}
@@ -526,41 +410,28 @@ func TestConfirmWithReport(t *testing.T) {
 	}
 }
 
-func TestConfirmArtifactRefused(t *testing.T) {
-	f := newFake()
-	f.fail["artifact create"] = true
-	f.errs = map[string]string{"artifact create": "HTTP 403"}
-	d := Draft{ReportID: "abc", Mode: Confirm, Repo: "projectbluefin/dakota", Body: "x", IssueRef: "3", Attachment: []byte("{}")}
-	r, err := Submit(context.Background(), f.exec, t.TempDir(), d)
-	if err != nil || r.GistURL != "https://gist.github.com/abc" || f.count("gist create --desc bluefin-report abc --filename systemd-report-abc.json -") != 1 ||
-		f.count("issue comment") != 1 || !strings.Contains(f.in("issue comment"), "Full report: https://gist.github.com/abc") {
-		t.Fatal(err, r, f.calls)
-	}
-}
-
-func TestConfirmResumeAfterArtifact(t *testing.T) {
+func TestConfirmResumeAfterGist(t *testing.T) {
 	f, dir := newFake(), t.TempDir()
-	f.fail["issue comment"] = true // crash between artifact and comment
+	f.fail["issue comment"] = true // crash between gist and comment
 	d := Draft{ReportID: "abc", Mode: Confirm, Repo: "projectbluefin/dakota", Body: "x", IssueRef: "3", Attachment: []byte("{}")}
 	if _, err := Submit(context.Background(), f.exec, dir, d); err == nil {
 		t.Fatal("comment failure should be reported")
 	}
 	f.fail["issue comment"] = false
-	f.out["artifact list"] = "systemd-report.json\nsystemd-report-abc.json\n"
 	if _, err := Resume(context.Background(), f.exec, dir, "abc"); err != nil {
 		t.Fatal(err)
 	}
-	// Second run started at CommentPending: no artifact listing or re-upload, the comment checked then posted once.
-	if f.count("issue artifact create") != 1 || f.count("issue comment") != 2 || f.count("api --paginate repos/projectbluefin/dakota/issues/3/comments") != 1 {
+	// Second run started at CommentPending: no gist re-upload, the confirm comment checked then posted once.
+	if f.count("gist create") != 1 || f.count("issue comment") != 2 || f.count("api --paginate repos/projectbluefin/dakota/issues/3/comments") != 1 {
 		t.Fatal(f.calls)
 	}
-	// Crash before the artifact step finished: Resume lists by name and skips re-creating.
+	// Crash during gist create: Resume resolves gist via REST and posts comment once.
 	f, dir = newFake(), t.TempDir()
-	f.fail["artifact create"] = true
+	f.fail["gist create"] = true
 	Submit(context.Background(), f.exec, dir, d)
-	f.fail["artifact create"] = false
-	f.out["artifact list"] = "systemd-report-abc.json\n"
-	if _, err := Resume(context.Background(), f.exec, dir, "abc"); err != nil || f.count("issue artifact create") != 1 || f.count("issue comment") != 1 {
+	f.fail["gist create"] = false
+	f.out["api gists"] = "https://gist.github.com/abc\n"
+	if _, err := Resume(context.Background(), f.exec, dir, "abc"); err != nil || f.count("gist create") != 1 || f.count("issue comment") != 1 {
 		t.Fatal(err, f.calls)
 	}
 }
@@ -678,40 +549,43 @@ func TestLabelsAndArtifact(t *testing.T) {
 		if f.count(create+" -f title=t -F body=@- -f labels[]=kind/bug -f labels[]=area/gaming -f type=Bug") != 1 {
 			t.Fatal(f.calls)
 		}
-		slash := f.count("issue comment --repo projectbluefin/dakota --body-file - -- 7")
-		if maintainer && slash != 0 || !maintainer && (slash != 1 || !slices.Contains(f.stdin, "/kind bug\n/area gaming")) {
+		comments := f.count("issue comment --repo projectbluefin/dakota --body-file - -- 7")
+		if maintainer && (comments != 1 || slices.Contains(f.stdin, "/kind bug\n/area gaming")) {
 			t.Fatal(maintainer, f.calls, f.stdin)
 		}
-		if f.count(artifact) != 1 {
+		if !maintainer && (comments != 2 || !slices.Contains(f.stdin, "/kind bug\n/area gaming")) {
+			t.Fatal(maintainer, f.calls, f.stdin)
+		}
+		if f.count("issue artifact") != 0 || f.count("gist create") != 1 {
 			t.Fatal(f.calls)
 		}
 	}
 }
 
-func TestNoAttachmentNoArtifact(t *testing.T) {
+func TestNoAttachmentNoGist(t *testing.T) {
 	f := newFake()
 	d := draft
 	d.Attachment = nil
 	if _, err := Submit(context.Background(), f.exec, t.TempDir(), d); err != nil || f.count("issue artifact") != 0 || f.count("gist") != 0 ||
-		strings.Contains(f.in(create), "Full report") {
+		f.count("issue comment") != 0 || strings.Contains(f.in(create), "Full report") {
 		t.Fatal(err, f.calls)
 	}
 }
 
-func TestResumeAfterArtifactFailure(t *testing.T) {
+func TestResumeAfterGistFailure(t *testing.T) {
 	for _, exists := range []bool{false, true} {
 		f, dir := newFake(), t.TempDir()
 		f.out["issue create"] = "https://github.com/projectbluefin/dakota/issues/7 \n" // labels dropped
-		f.fail["artifact create"] = true
+		f.fail["gist create"] = true
 		r, err := Submit(context.Background(), f.exec, dir, draft)
 		p, _ := Pending(dir)
-		if err == nil || r.IssueURL == "" || len(p) != 1 || p[0].Stage != LabelsDone {
+		if err == nil || r.IssueURL == "" || len(p) != 1 || p[0].Stage != Uncertain {
 			t.Fatal(err, r, p)
 		}
-		f.fail["artifact create"] = false
+		f.fail["gist create"] = false
 		f.out["issue comment"] = "" // comment already posted by us
 		if exists {
-			f.out["artifact list"] = "systemd-report.json\n"
+			f.out["api gists"] = "https://gist.github.com/abc\n"
 		}
 		if _, err := Resume(context.Background(), f.exec, dir, p[0].ReportID); err != nil {
 			t.Fatal(err)
@@ -720,7 +594,7 @@ func TestResumeAfterArtifactFailure(t *testing.T) {
 		if exists {
 			want = 1
 		}
-		if f.count(create) != 1 || f.count("issue comment") != 1 || f.count("issue artifact create") != want || f.count("gist") != 0 {
+		if f.count(create) != 1 || f.count("issue comment") != 2 || f.count("gist create") != want || f.count("issue artifact") != 0 {
 			t.Fatal(exists, f.calls)
 		}
 		if p, _ := Pending(dir); len(p) != 0 {
@@ -741,7 +615,7 @@ func TestResumeAfterCrashPostIssue(t *testing.T) {
 	if _, err := Resume(context.Background(), f.exec, dir, "r1"); err != nil {
 		t.Fatal(err)
 	}
-	if f.count(create) != 0 || f.count("issue comment") != 0 || f.count(artifact) != 1 {
+	if f.count(create) != 0 || f.count("issue comment") != 1 || f.count("gist create") != 1 || f.count("issue artifact") != 0 {
 		t.Fatal(f.calls)
 	}
 }
@@ -761,7 +635,7 @@ func TestResumeAfterCrashPostIssueNonProw(t *testing.T) {
 			t.Fatal(repo, err)
 		}
 		if f.count("api --method POST") != 0 || f.count("issue view") != 0 || f.count("api user") != 0 || f.count("api --paginate") != 0 ||
-			f.count("issue comment") != 0 || f.count("issue artifact create 7 --body-file - --name systemd-report.json -R "+repo) != 1 {
+			f.count("issue comment --repo "+repo+" --body-file - -- 7") != 1 || f.count("gist create") != 1 || f.count("issue artifact") != 0 {
 			t.Fatal(repo, f.calls)
 		}
 		if p, _ := Pending(dir); len(p) != 0 {
@@ -770,41 +644,10 @@ func TestResumeAfterCrashPostIssueNonProw(t *testing.T) {
 	}
 }
 
-func TestArtifactRefusedFallsBackToGist(t *testing.T) {
-	for _, stderr := range []string{"HTTP 403: Resource not accessible by integration", `unknown command "artifact" for "gh issue"`} {
-		f, dir := newFake(), t.TempDir()
-		f.fail["artifact create"] = true
-		f.errs = map[string]string{"artifact create": stderr}
-		d := draft
-		d.ReportID = NewReportID()
-		r, err := Submit(context.Background(), f.exec, dir, d)
-		if p, _ := Pending(dir); err != nil || r.IssueURL == "" || r.GistURL != "https://gist.github.com/abc" || len(p) != 0 {
-			t.Fatalf("%q: err=%v r=%v pending=%v", stderr, err, r, p)
-		}
-		link := "Full report: https://gist.github.com/abc\n<!-- bluefin-report-id: " + d.ReportID + " -->"
-		if f.count("gist create --desc bluefin-report "+d.ReportID+" --filename systemd-report.json -") != 1 || f.in("gist create") != "{}" ||
-			f.count("issue comment --repo projectbluefin/dakota --body-file - -- 7") != 1 || f.in("issue comment") != link || f.count("api --paginate") != 0 {
-			t.Fatal(stderr, f.calls, f.stdin)
-		}
-	}
-	// A transient failure keeps it pending for Resume, without a gist.
-	f, dir := newFake(), t.TempDir()
-	f.fail["artifact create"] = true
-	d := draft
-	d.ReportID = NewReportID()
-	if _, err := Submit(context.Background(), f.exec, dir, d); err == nil {
-		t.Fatal("transient artifact failure should be reported")
-	}
-	if p, _ := Pending(dir); len(p) != 1 || p[0].Stage != LabelsDone || p[0].Draft.Attachment == nil || f.count("gist") != 0 {
-		t.Fatal("transient artifact failure should stay pending", p, f.calls)
-	}
-}
-
-func TestFallbackResumeNeverDuplicates(t *testing.T) {
+func TestGistResumeNeverDuplicates(t *testing.T) {
 	for _, posted := range []bool{false, true} {
 		f, dir := newFake(), t.TempDir()
-		f.fail["artifact create"], f.fail["gist create"] = true, true
-		f.errs = map[string]string{"artifact create": "HTTP 403"}
+		f.fail["gist create"] = true
 		Submit(context.Background(), f.exec, dir, draft)
 		p, _ := Pending(dir)
 		if len(p) != 1 || p[0].Stage != Uncertain || p[0].IssueURL == "" {
@@ -941,130 +784,24 @@ func TestAccountLookupFailureFailsClosed(t *testing.T) {
 	}
 }
 
-func shots(t *testing.T, n int, ext string, size int) []string {
-	src := t.TempDir()
-	var ps []string
-	for i := range n {
-		p := filepath.Join(src, strings.Repeat("s", i+1)+ext)
-		var b bytes.Buffer // a real image: Submit re-encodes screenshots
-		img := image.NewGray(image.Rect(0, 0, 1, 1))
-		if ext == ".jpg" {
-			jpeg.Encode(&b, img, nil)
-		} else {
-			png.Encode(&b, img)
-		}
-		if err := os.WriteFile(p, append(b.Bytes(), make([]byte, max(0, size-b.Len()))...), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		ps = append(ps, p)
-	}
-	return ps
-}
-
-func TestScreenshots(t *testing.T) {
-	f, dir := newFake(), t.TempDir()
-	d := draft
-	d.ReportID = NewReportID()
-	d.Screenshots = shots(t, 2, ".png", 10)
-	if _, err := Submit(context.Background(), f.exec, dir, d); err != nil {
-		t.Fatal(err)
-	}
-	copied := filepath.Join(dir, d.ReportID, "screenshots")
-	want := "issue artifact create 7 --body-file - --name screenshots.md -R projectbluefin/dakota --attach " + filepath.Join(copied, "s.png") + " --attach " + filepath.Join(copied, "ss.png")
-	if f.count(want) != 1 || f.in(want) != "Screenshots\n" || f.count("issue comment") != 0 || f.count(artifact) != 1 {
-		t.Fatal(f.calls)
-	}
-	if _, err := os.Stat(copied); !os.IsNotExist(err) {
-		t.Fatal("copied screenshots not removed when Published", err)
-	}
-
-	f = newFake()
-	d.ReportID, d.Screenshots = NewReportID(), nil
-	if _, err := Submit(context.Background(), f.exec, dir, d); err != nil || f.count("issue comment") != 0 || f.count("issue artifact create 7 --body-file - --name screenshots") != 0 {
-		t.Fatal(err, f.calls)
-	}
-}
-
-// A screenshots artifact that already exists (crash after create) is found by name, not uploaded again.
-func TestScreenshotsResume(t *testing.T) {
-	f, dir := newFake(), t.TempDir()
-	d := draft
-	d.ReportID = NewReportID()
-	d.Screenshots = shots(t, 1, ".gif", 10)
-	f.fail["artifact create"] = true
-	if _, err := Submit(context.Background(), f.exec, dir, d); err == nil {
-		t.Fatal("want warning")
-	}
-	s, _ := load(filepath.Join(dir, d.ReportID, "state.json"))
-	if s.Stage != LabelsDone {
-		t.Fatal(s.Stage)
-	}
-	os.Remove(d.Screenshots[0]) // originals may move; the draft copy is used
-	if fi, err := os.Stat(s.Draft.Screenshots[0]); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatal("not copied 0600", err)
-	}
-	f = newFake()
-	f.out["artifact list"] = "systemd-report.json\nscreenshots.md\n"
-	if _, err := Resume(context.Background(), f.exec, dir, d.ReportID); err != nil || f.count("issue artifact create") != 0 || f.count("issue comment") != 0 {
-		t.Fatal(err, f.calls)
-	}
-	if p, _ := Pending(dir); len(p) != 0 {
-		t.Fatal(p)
-	}
-}
-
-// When GitHub refuses artifacts, screenshots fall back to one comment on the issue.
-func TestScreenshotsArtifactsRefused(t *testing.T) {
-	for _, withReport := range []bool{true, false} {
-		f, dir := newFake(), t.TempDir()
-		d := draft
-		d.ReportID = NewReportID()
-		d.Screenshots = shots(t, 1, ".png", 10)
-		gists, creates := 1, 1
-		if !withReport { // screenshots only: refusal comes from the screenshots artifact, and no gist is needed
-			d.Attachment, gists = nil, 0
-		}
-		f.fail["artifact create"], f.errs = true, map[string]string{"artifact create": "HTTP 403"}
-		if _, err := Submit(context.Background(), f.exec, dir, d); err != nil {
-			t.Fatal(withReport, err, f.calls)
-		}
-		marker := "<!-- bluefin-report-screenshots: " + d.ReportID + " -->"
-		if f.count("issue artifact create") != creates || f.count("gist create") != gists ||
-			!slices.ContainsFunc(f.stdin, func(in string) bool { return in == "Screenshots\n"+marker }) ||
-			f.count("issue comment --repo projectbluefin/dakota --body-file - --attach ") != 1 {
-			t.Fatal(withReport, f.calls)
-		}
-		if p, _ := Pending(dir); len(p) != 0 {
-			t.Fatal(withReport, "not Published", p)
-		}
-	}
-}
-
 func TestResumeRefusesDraftEditedOnDisk(t *testing.T) {
-	for _, edit := range []string{"body", "screenshot"} {
-		f, dir := newFake(), t.TempDir()
-		d := draft
-		d.ReportID = NewReportID()
-		d.Screenshots = shots(t, 1, ".gif", 10)
-		f.fail["artifact create"] = true // leave an unfinished draft
-		Submit(context.Background(), f.exec, dir, d)
-		state := filepath.Join(dir, d.ReportID, "state.json")
-		s, _ := load(state)
-		if edit == "body" {
-			s.Draft.Body += " edited"
-			b, _ := json.Marshal(s)
-			os.WriteFile(state, b, 0o600)
-		} else {
-			os.WriteFile(s.Draft.Screenshots[0], []byte("other image"), 0o600)
-		}
-		before, _ := os.ReadFile(state)
-		f = newFake()
-		if _, err := Resume(context.Background(), f.exec, dir, d.ReportID); !errors.Is(err, ErrDraftChanged) || len(f.calls) != 0 {
-			t.Fatalf("%s: err=%v calls=%v", edit, err, f.calls)
-		}
-		if after, _ := os.ReadFile(state); !bytes.Equal(before, after) {
-			t.Fatalf("%s: edited draft was overwritten", edit)
-		}
+	f, dir := newFake(), t.TempDir()
+	d := draft
+	d.ReportID = NewReportID()
+	f.fail["issue comment"] = true // leave an unfinished draft
+	Submit(context.Background(), f.exec, dir, d)
+	state := filepath.Join(dir, d.ReportID, "state.json")
+	s, _ := load(state)
+	s.Draft.Body += " edited"
+	b, _ := json.Marshal(s)
+	os.WriteFile(state, b, 0o600)
+	before, _ := os.ReadFile(state)
+	f = newFake()
+	if _, err := Resume(context.Background(), f.exec, dir, d.ReportID); !errors.Is(err, ErrDraftChanged) || len(f.calls) != 0 {
+		t.Fatalf("err=%v calls=%v", err, f.calls)
+	}
+	if after, _ := os.ReadFile(state); !bytes.Equal(before, after) {
+		t.Fatalf("edited draft was overwritten")
 	}
 }
 
@@ -1081,42 +818,10 @@ func TestPendingListsReadableDraftsBesideCorruptOne(t *testing.T) {
 	}
 }
 
-func TestScreenshotsConfirm(t *testing.T) {
-	f, dir := newFake(), t.TempDir()
-	d := Draft{Mode: Confirm, Repo: "projectbluefin/dakota", Body: "b", IssueRef: "3", Screenshots: shots(t, 1, ".jpg", 10)}
-	if _, err := Submit(context.Background(), f.exec, dir, d); err != nil {
-		t.Fatal(err)
-	}
-	shots := slices.IndexFunc(f.calls, func(c string) bool {
-		return strings.HasPrefix(c, "issue artifact create 3 --body-file - --name screenshots-")
-	})
-	last := f.calls[len(f.calls)-1]
-	if shots < 0 || !strings.HasSuffix(f.calls[shots], "s.jpg") || f.stdin[shots] != "Screenshots\n" ||
-		f.count("issue comment") != 1 || strings.Contains(last, "--attach") || !strings.HasSuffix(last, "-- 3") ||
-		strings.Contains(f.in("issue comment"), "bluefin-report-screenshots") {
-		t.Fatal(f.calls)
-	}
-}
-
-func TestScreenshotLimits(t *testing.T) {
-	for name, ps := range map[string][]string{
-		"count": shots(t, 11, ".png", 1),
-		"size":  shots(t, 1, ".png", MaxScreenshotBytes+1),
-		"ext":   shots(t, 1, ".exe", 1),
-	} {
-		f := newFake()
-		d := draft
-		d.Screenshots = ps
-		if _, err := Submit(context.Background(), f.exec, t.TempDir(), d); err == nil || len(f.calls) != 0 {
-			t.Errorf("%s: err=%v calls=%v", name, err, f.calls)
-		}
-	}
-}
-
 func TestUnfinishedDraftIsNeverPublished(t *testing.T) {
 	dir := t.TempDir()
 	d := Draft{ReportID: "r1", Repo: "projectbluefin/dakota", Title: "T", Body: "half", Steps: "s"}
-	if _, err := SaveUnfinished(dir, d); err != nil {
+	if err := SaveUnfinished(dir, d); err != nil {
 		t.Fatal(err)
 	}
 	f := &fake{}
@@ -1143,44 +848,10 @@ func TestSaveUnfinishedKeepsReviewedReport(t *testing.T) {
 	if err := save(dir, s); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := SaveUnfinished(dir, Draft{ReportID: "r2", Repo: "projectbluefin/dakota", Body: "x"}); err == nil {
+	if err := SaveUnfinished(dir, Draft{ReportID: "r2", Repo: "projectbluefin/dakota", Body: "x"}); err == nil {
 		t.Fatal("SaveUnfinished overwrote a reviewed report")
 	}
-	if _, err := SaveUnfinished(dir, Draft{ReportID: "../x"}); err == nil {
+	if err := SaveUnfinished(dir, Draft{ReportID: "../x"}); err == nil {
 		t.Fatal("SaveUnfinished accepted a bad id")
-	}
-}
-
-func TestSaveUnfinishedKeepsEarlierScreenshot(t *testing.T) {
-	dir := t.TempDir()
-	first := shots(t, 1, ".png", 10)[0]
-	d := Draft{ReportID: "r3", Repo: "projectbluefin/dakota", Screenshots: []string{first}}
-	saved, err := SaveUnfinished(dir, d)
-	if err != nil || len(saved) != 1 {
-		t.Fatalf("saved = %v, %v", saved, err)
-	}
-	kept, err := os.ReadFile(saved[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	second := filepath.Join(t.TempDir(), filepath.Base(first)) // same upload name, other picture
-	var b bytes.Buffer
-	png.Encode(&b, image.NewGray(image.Rect(0, 0, 2, 2)))
-	if err := os.WriteFile(second, b.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d.Screenshots = []string{saved[0], second}
-	again, err := SaveUnfinished(dir, d)
-	if err != nil || len(again) != 2 || again[0] != saved[0] || again[1] == again[0] {
-		t.Fatalf("again = %v, %v", again, err)
-	}
-	if got, _ := os.ReadFile(again[0]); !bytes.Equal(got, kept) {
-		t.Fatal("re-saving overwrote the kept screenshot copy")
-	}
-	if err := os.Remove(again[0]); err != nil { // e.g. the draft was discarded meanwhile
-		t.Fatal(err)
-	}
-	if last, err := SaveUnfinished(dir, Draft{ReportID: "r3", Screenshots: again}); err != nil || !slices.Equal(last, again[1:]) {
-		t.Fatalf("missing copy kept: %v, %v", last, err)
 	}
 }

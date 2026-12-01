@@ -15,13 +15,13 @@ func TestComposeDraft(t *testing.T) {
 	}
 	d, ok := composeDraft("id", composeForm{
 		Mode: publish.NewIssue, Repo: "projectbluefin/dakota", Title: " Wi-Fi drops ", IssueRef: "#4",
-		Desc: "It drops\n", Steps: "1. wait", Queue: "3-human-queue", Area: "hardware", Shots: []string{"/a.png"},
+		Desc: "It drops\n", Steps: "1. wait", Queue: "3-human-queue", Area: "hardware",
 	})
 	if !ok {
 		t.Fatal("a written form must be saved")
 	}
 	if d.ReportID != "id" || d.Title != "Wi-Fi drops" || d.Body != "It drops\n" || d.Steps != "1. wait" ||
-		d.Queue != "3-human-queue" || d.Area != "hardware" || d.IssueRef != "" || len(d.Screenshots) != 1 {
+		d.Queue != "3-human-queue" || d.Area != "hardware" || d.IssueRef != "" {
 		t.Fatalf("draft = %+v", d)
 	}
 	d, ok = composeDraft("id", composeForm{
@@ -39,11 +39,11 @@ func TestComposeDraft(t *testing.T) {
 func TestUnfinishedDraftRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	d, _ := composeDraft("abc123", composeForm{Mode: publish.NewIssue, Repo: "projectbluefin/dakota", Title: "T", Desc: "body", Steps: "steps"})
-	if _, err := publish.SaveUnfinished(dir, d); err != nil {
+	if err := publish.SaveUnfinished(dir, d); err != nil {
 		t.Fatal(err)
 	}
 	d.Body = "body edited"
-	if _, err := publish.SaveUnfinished(dir, d); err != nil {
+	if err := publish.SaveUnfinished(dir, d); err != nil {
 		t.Fatal(err)
 	}
 	ds, err := publish.Pending(dir)
@@ -65,7 +65,7 @@ func TestRestoreUnfinishedDraft(t *testing.T) {
 		Desc: "It drops", Steps: "1. wait", Queue: "3-human-queue", Area: "hardware",
 	}
 	d, _ := composeDraft("abc123", f)
-	if _, err := publish.SaveUnfinished(dir, d); err != nil {
+	if err := publish.SaveUnfinished(dir, d); err != nil {
 		t.Fatal(err)
 	}
 	u := &ui{stateDir: dir}

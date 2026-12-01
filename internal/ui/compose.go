@@ -6,13 +6,10 @@ import (
 	"log"
 	"os"
 	"os/user"
-	"path/filepath"
-	"slices"
 	"strings"
 
 	"codeberg.org/puregotk/puregotk/v4/adw"
 	"codeberg.org/puregotk/puregotk/v4/gio"
-	"codeberg.org/puregotk/puregotk/v4/glib"
 	"codeberg.org/puregotk/puregotk/v4/gobject"
 	"codeberg.org/puregotk/puregotk/v4/gtk"
 
@@ -115,45 +112,6 @@ func (u *ui) buildCompose() {
 		u.optIn = append(u.optIn, r)
 	}
 
-	sg := group(i18n.G("Screenshots"))
-	sg.SetDescription(i18n.G("Public. Metadata is stripped by re-encoding. PNG, JPEG or GIF; up to 10 files, 10 MB each"))
-	u.shotList = gtk.NewListBox()
-	u.shotList.SetSelectionMode(gtk.SelectionNoneValue)
-	u.shotList.AddCssClass("boxed-list")
-	sg.Add(&u.shotList.Widget)
-	filter := gtk.NewFileFilter()
-	filter.SetName(i18n.G("Images"))
-	for _, ext := range publish.ScreenshotExts {
-		filter.AddSuffix(ext[1:])
-	}
-	u.shotDialog = gtk.NewFileDialog()
-	u.shotDialog.SetTitle(i18n.G("Add Screenshots"))
-	u.shotDialog.SetDefaultFilter(filter)
-	picked := hold(gio.AsyncReadyCallback(func(_, res, _ uintptr) {
-		files, err := u.shotDialog.OpenMultipleFinish(gio.SimpleAsyncResultNewFromInternalPtr(res))
-		if err != nil || files == nil {
-			return // cancelled
-		}
-		for i := range files.GetNItems() {
-			o := files.GetObject(i)
-			if p := (&gio.FileBase{Ptr: o.Ptr}).GetPath(); p != "" && !slices.Contains(u.shots, p) && fileExists(p) {
-				u.shots = append(u.shots, p)
-			}
-			o.Unref()
-		}
-		if len(u.shots) > publish.MaxScreenshots {
-			u.shots = u.shots[:publish.MaxScreenshots]
-			u.toast(fmt.Sprintf(i18n.NG("Only %d screenshot can be attached", "Only %d screenshots can be attached", publish.MaxScreenshots), publish.MaxScreenshots))
-		}
-		u.syncShots()
-	}))
-	u.addShot = adw.NewButtonRow() // HIG: add button row at the end of an editable list
-	u.addShot.Ref()                // syncShots re-appends it after RemoveAll
-	u.addShot.SetTitle(i18n.G("Add Screenshots…"))
-	u.addShot.SetStartIconName("list-add-symbolic")
-	u.addShot.ConnectActivated(hold(func(adw.ButtonRow) { u.shotDialog.OpenMultiple(&u.win.Window, nil, picked, 0) }))
-	u.shotList.Append(&u.addShot.Widget)
-
 	u.reviewBtn = pill(i18n.G("Review"), u.openReview)
 	u.reviewBtn.AddCssClass("suggested-action")
 	u.reviewBtn.SetHalign(gtk.AlignCenterValue)
@@ -162,34 +120,11 @@ func (u *ui) buildCompose() {
 	u.reviewBtn.SetSensitive(false)
 
 	u.newOnly = []*gtk.Widget{&u.title.Widget, &u.queue.Widget, &u.area.Widget, &stepsGroup.Widget}
-	tv2 := u.toolbar(nil, scrolled(&g.Widget, &dg.Widget, &stepsGroup.Widget, &og.Widget, &xg.Widget, &sg.Widget))
+	tv2 := u.toolbar(nil, scrolled(&g.Widget, &dg.Widget, &stepsGroup.Widget, &og.Widget, &xg.Widget))
 	tv2.AddBottomBar(&u.reviewBtn.Widget) // like Review's Publish: always visible, never scrolled away
 	u.composePage = adw.NewNavigationPage(&tv2.Widget, i18n.G("New Issue"))
 	u.composePage.SetTag("compose")
 	u.nav.Add(u.composePage)
-}
-
-// syncShots rebuilds the screenshot list; each Remove button targets win.shot-remove with its path.
-func (u *ui) syncShots() {
-	u.shotList.RemoveAll()
-	for _, p := range u.shots {
-		r := adw.NewActionRow()
-		r.SetTitle(filepath.Base(p))
-		r.SetTitleLines(1)
-		b := gtk.NewButtonFromIconName("list-remove-symbolic")
-		b.SetTooltipText(i18n.G("Remove"))
-		b.SetValign(gtk.AlignCenterValue)
-		b.AddCssClass("flat")
-		b.SetActionName("win.shot-remove")
-		b.SetActionTargetValue(glib.NewVariantString(p))
-		r.AddSuffix(&b.Widget)
-		u.shotList.Append(&r.Widget)
-	}
-	u.shotList.Append(&u.addShot.Widget)
-	if u.consentIssue != nil { // shots changed: Review consent no longer covers them
-		u.consentIssue.SetActive(false)
-		u.consentReport.SetActive(false)
-	}
 }
 
 func (u *ui) selectedRepo() string {
@@ -297,8 +232,6 @@ func (u *ui) resetCompose() {
 	for _, r := range u.optIn {
 		r.SetActive(false)
 	}
-	u.shots = nil
-	u.syncShots()
 }
 
 // ---------- Review ----------
@@ -349,7 +282,6 @@ func (u *ui) buildReview() {
 	sw.SetStack(stack)
 	sw.SetHalign(gtk.AlignCenterValue)
 
-	u.shotsGroup = group(i18n.G("Attachments"))
 	u.consentGroup = group(i18n.G("Consent"))
 	cg := u.consentGroup
 	u.consentIssue = adw.NewSwitchRow()
@@ -392,7 +324,7 @@ func (u *ui) buildReview() {
 	btns.SetMarginTop(6)
 	btns.SetMarginBottom(6)
 
-	tv := u.toolbar(nil, scrolled(&sw.Widget, &stack.Widget, &u.shotsGroup.Widget, &cg.Widget))
+	tv := u.toolbar(nil, scrolled(&sw.Widget, &stack.Widget, &cg.Widget))
 	tv.AddBottomBar(&btns.Widget)
 	p := adw.NewNavigationPage(&tv.Widget, i18n.G("Review"))
 	p.SetTag("review")
@@ -489,19 +421,7 @@ func (u *ui) showReview(vals map[string]string) {
 	if len(p.Removed)+len(p.Omitted) == 0 {
 		row(i18n.G("Nothing"), i18n.G("No values needed scrubbing"))
 	}
-	names := make([]string, len(u.shots))
-	for i, p := range u.shots {
-		names[i] = filepath.Base(p)
-	}
-	u.shotsGroup.SetDescription(strings.Join(names, "\n"))
-	u.shotsGroup.SetVisible(len(u.shots) > 0)
 	u.consentGroup.SetDescription("Publish to " + u.selectedRepo())
-	if len(u.shots) > 0 {
-		u.consentGroup.SetDescription(u.consentGroup.GetDescription() + "\n" + fmt.Sprintf(i18n.NG(
-			"%d screenshot becomes public. Metadata is stripped, but image content is not scrubbed.",
-			"%d screenshots become public. Metadata is stripped, but image content is not scrubbed.",
-			len(u.shots)), len(u.shots)))
-	}
 	u.consentIssue.SetActive(false)
 	u.consentReport.SetActive(false)
 	u.consentReport.SetVisible(u.attach.GetActive())

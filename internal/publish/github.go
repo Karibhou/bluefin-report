@@ -111,7 +111,7 @@ func lookup(ctx context.Context, gh Exec, s *Saved) error {
 		}
 		return strings.TrimSpace(strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]), nil
 	}
-	if s.IssueURL != "" { // the issue exists; only the fallback gist is in doubt
+	if s.IssueURL != "" { // the issue exists; only the report gist is in doubt
 		url, err := find("gists?per_page=100"+since,
 			fmt.Sprintf(`.[] | select(.description == "bluefin-report %s") | .html_url`, s.ReportID))
 		if err != nil {
@@ -205,16 +205,16 @@ func run(ctx context.Context, gh Exec, dir string, s *Saved) (Result, error) {
 	n := s.IssueURL[strings.LastIndex(s.IssueURL, "/")+1:]
 	// Issue already exists from here on: failures are warnings, and the next Resume re-checks before writing.
 	warn := func(what string, err error, errb []byte) (Result, error) {
-		return r, fmt.Errorf("issue filed at %s, but %s failed (retry to finish): %w: %s", s.IssueURL, what, err, strings.TrimSpace(string(errb)))
+		if msg := strings.TrimSpace(string(errb)); msg != "" {
+			return r, fmt.Errorf("issue filed at %s, but %s failed (retry to finish): %w: %s", s.IssueURL, what, err, msg)
+		}
+		return r, fmt.Errorf("issue filed at %s, but %s failed (retry to finish): %w", s.IssueURL, what, err)
 	}
 	final := Published
-	if len(d.Screenshots) > 0 && d.Mode == NewIssue && !s.ShotsArtifact {
-		final = ShotsPending
-	}
 	if d.Mode == Confirm || d.Mode == Update {
 		final = CommentPending
 	}
-	freshShots := false // ShotsPending reached in this run: no comment can exist yet
+	freshComment := false // CommentPending reached in this run: no comment can exist yet
 	if s.Stage == IssueCreated {
 		if !fresh && usesProw {
 			out, errb, err := gh(ctx, nil, "issue", "view", n, "-R", d.Repo, "--json", "labels", "--jq", "[.labels[].name]|join(\",\")")
@@ -252,52 +252,10 @@ func run(ctx context.Context, gh Exec, dir string, s *Saved) (Result, error) {
 		}
 	}
 	if s.Stage == LabelsDone {
-		// The full report goes on the issue as a fenced-JSON artifact. Only when GitHub or an older gh
-		// refuses artifacts outright (no permission, preview unavailable) does it fall back to a secret
-		// gist linked in a comment; transient failures leave the draft pending for Resume.
-		exists, refused := false, false
-		var artifacts []string
-		if (d.Attachment != nil || len(d.Screenshots) > 0) && !fresh {
-			out, errb, err := gh(ctx, nil, "issue", "artifact", "list", n, "-R", d.Repo, "--json", "name", "--jq", ".[].name")
-			if err != nil && !artifactsRefused(errb) {
-				return warn("reading artifacts", err, errb)
-			}
-			refused = err != nil
-			artifacts = strings.Split(strings.TrimSpace(string(out)), "\n")
-			exists = slices.Contains(artifacts, name)
-		}
-		if d.Attachment != nil && !exists && !refused {
-			doc := slices.Concat([]byte("```json\n"), d.Attachment, []byte("\n```\n"))
-			if _, errb, err := gh(ctx, doc, "issue", "artifact", "create", n, "--body-file", "-", "--name", name, "-R", d.Repo); err != nil {
-				if !artifactsRefused(errb) {
-					return warn("attaching the report", err, errb)
-				}
-				refused = true
-			}
-		}
-		if len(d.Screenshots) > 0 && !refused {
-			// One Markdown artifact; gh appends every unreferenced --attach image to it. A partial
-			// upload still saves the artifact, so a retry finds it by name and does not upload again.
-			shots := shotsArtifactName(d)
-			if !slices.Contains(artifacts, shots) {
-				args := append([]string{"issue", "artifact", "create", n, "--body-file", "-", "--name", shots, "-R", d.Repo}, attachArgs(d.Screenshots)...)
-				if _, errb, err := gh(ctx, []byte("Screenshots\n"), args...); err != nil {
-					if !artifactsRefused(errb) {
-						return warn("uploading screenshots", err, errb)
-					}
-				} else {
-					s.ShotsArtifact = true
-				}
-			} else {
-				s.ShotsArtifact = true
-			}
-			if s.ShotsArtifact && final == ShotsPending {
-				final = Published
-			}
-		}
-		s.Stage, freshShots = final, true
-		if refused && d.Attachment != nil {
+		if d.Attachment != nil {
 			s.Stage = GistPending
+		} else {
+			s.Stage, freshComment = final, true
 		}
 		if err := save(dir, s); err != nil {
 			return r, err
@@ -305,7 +263,7 @@ func run(ctx context.Context, gh Exec, dir string, s *Saved) (Result, error) {
 	}
 	freshGist := false
 	if s.Stage == GistPending {
-		url, err := step(GistPending, GistCreated, d.Attachment, "gist", "create",
+		url, err := step(GistPending, GistCreated, d.Attachment, "gist", "create", "--public",
 			"--desc", "bluefin-report "+s.ReportID, "--filename", name, "-")
 		if err != nil {
 			return r, fmt.Errorf("issue filed at %s, but attaching the report failed (retry to finish): %w", s.IssueURL, err)
@@ -331,29 +289,7 @@ func run(ctx context.Context, gh Exec, dir string, s *Saved) (Result, error) {
 				return warn("linking the report", err, errb)
 			}
 		}
-		s.Stage, freshShots = final, true
-		if err := save(dir, s); err != nil {
-			return r, err
-		}
-	}
-	if s.Stage == ShotsPending {
-		marker := "<!-- bluefin-report-screenshots: " + s.ReportID + " -->"
-		posted := false
-		if !freshShots {
-			out, errb, err := gh(ctx, nil, "api", "--paginate", fmt.Sprintf("repos/%s/issues/%s/comments?per_page=100", d.Repo, n),
-				"--jq", fmt.Sprintf(`.[] | select(.body // "" | contains(%q)) | .id`, marker))
-			if err != nil {
-				return warn("reading comments", err, errb)
-			}
-			posted = strings.TrimSpace(string(out)) != ""
-		}
-		if !posted {
-			args := append([]string{"issue", "comment", "--repo", d.Repo, "--body-file", "-"}, attachArgs(d.Screenshots)...)
-			if _, errb, err := gh(ctx, []byte("Screenshots\n"+marker), append(args, "--", n)...); err != nil {
-				return warn("uploading screenshots", err, errb)
-			}
-		}
-		s.Stage = Published
+		s.Stage, freshComment = final, true
 		if err := save(dir, s); err != nil {
 			return r, err
 		}
@@ -361,7 +297,7 @@ func run(ctx context.Context, gh Exec, dir string, s *Saved) (Result, error) {
 	if s.Stage == CommentPending {
 		marker := "<!-- bluefin-report-id: " + s.ReportID + " -->"
 		posted := false
-		if !freshShots {
+		if !freshComment {
 			out, errb, err := gh(ctx, nil, "api", "--paginate", fmt.Sprintf("repos/%s/issues/%s/comments?per_page=100", d.Repo, n),
 				"--jq", fmt.Sprintf(`.[] | select(.body // "" | contains(%q)) | .id`, marker))
 			if err != nil {
@@ -371,22 +307,15 @@ func run(ctx context.Context, gh Exec, dir string, s *Saved) (Result, error) {
 		}
 		if !posted {
 			body := d.Body
-			switch {
-			case s.GistURL != "":
+			if s.GistURL != "" {
 				body += "\n\nFull report: " + s.GistURL
-			case d.Attachment != nil:
-				body += "\n\nFull report: `" + name + "`, attached to this issue"
 			}
 			kind := "confirm"
 			if d.Mode == Update {
 				kind = "update"
 			}
 			body += "\n\n" + marker + "\n<!-- bluefin-report-" + kind + " -->"
-			args := []string{"issue", "comment", "--repo", d.Repo, "--body-file", "-"}
-			if !s.ShotsArtifact {
-				args = append(args, attachArgs(d.Screenshots)...)
-			}
-			if _, errb, err := gh(ctx, []byte(body), append(args, "--", n)...); err != nil {
+			if _, errb, err := gh(ctx, []byte(body), "issue", "comment", "--repo", d.Repo, "--body-file", "-", "--", n); err != nil {
 				return warn("commenting", err, errb)
 			}
 		}
@@ -396,18 +325,6 @@ func run(ctx context.Context, gh Exec, dir string, s *Saved) (Result, error) {
 		}
 	}
 	return r, nil
-}
-
-// artifactsRefused reports a permanent refusal (permission, missing preview command), as opposed to
-// a network failure worth retrying.
-func artifactsRefused(stderr []byte) bool {
-	s := string(stderr)
-	for _, m := range []string{"HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410", "HTTP 422", "unknown command", "Resource not accessible", "must have"} {
-		if strings.Contains(s, m) {
-			return true
-		}
-	}
-	return false
 }
 
 // hasLabels reports whether GitHub applied every label we asked for.

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -40,8 +39,7 @@ func (u *ui) publish() {
 	if u.attach.GetActive() {
 		d.Attachment = u.payload.JSON
 	}
-	d.Screenshots = slices.Clone(u.shots)
-	log.Printf("ui: publishing %s to %s (mode %d, %d attachment bytes, %d screenshots)", d.ReportID, d.Repo, d.Mode, len(d.Attachment), len(d.Screenshots))
+	log.Printf("ui: publishing %s to %s (mode %d, %d attachment bytes)", d.ReportID, d.Repo, d.Mode, len(d.Attachment))
 	u.run(d.ReportID, func() { u.publish() }, func(ctx context.Context, gh publish.Exec) (publish.Result, error) {
 		return publish.Submit(ctx, gh, u.stateDir, d)
 	})
@@ -122,7 +120,6 @@ func (u *ui) resumable(id string) bool {
 type composeForm struct {
 	Mode                                            publish.Mode
 	Repo, Title, IssueRef, Desc, Steps, Queue, Area string
-	Shots                                           []string
 }
 
 // composeDraft is the Compose form as an Unfinished draft; ok is false when there is nothing worth keeping.
@@ -139,8 +136,7 @@ func composeDraft(id string, f composeForm) (d publish.Draft, ok bool) {
 		d.Title, d.Queue, d.Area = strings.TrimSpace(f.Title), f.Queue, f.Area
 		d.IssueRef = ""
 	}
-	d.Screenshots = slices.Clone(f.Shots)
-	ok = strings.TrimSpace(d.Title) != "" || strings.TrimSpace(f.Desc) != "" || strings.TrimSpace(f.Steps) != "" || len(f.Shots) > 0
+	ok = strings.TrimSpace(d.Title) != "" || strings.TrimSpace(f.Desc) != "" || strings.TrimSpace(f.Steps) != ""
 	return d, ok
 }
 
@@ -148,7 +144,7 @@ func composeDraft(id string, f composeForm) (d publish.Draft, ok bool) {
 func draftForm(d publish.Draft) composeForm {
 	return composeForm{
 		Mode: d.Mode, Repo: d.Repo, Title: d.Title, IssueRef: d.IssueRef, Desc: d.Body, Steps: d.Steps,
-		Queue: d.Queue, Area: d.Area, Shots: slices.Clone(d.Screenshots),
+		Queue: d.Queue, Area: d.Area,
 	}
 }
 
@@ -170,7 +166,7 @@ func (u *ui) saveCompose(explicit bool) {
 	d, ok := composeDraft(id, composeForm{
 		Mode: u.mode, Repo: u.selectedRepo(), Title: u.title.GetText(), IssueRef: u.issueRef.GetText(),
 		Desc: bufText(u.desc), Steps: bufText(u.steps),
-		Queue: queues[u.queue.GetSelected()], Area: areas[u.area.GetSelected()], Shots: u.shots,
+		Queue: queues[u.queue.GetSelected()], Area: areas[u.area.GetSelected()],
 	})
 	if !ok {
 		if explicit {
@@ -178,8 +174,7 @@ func (u *ui) saveCompose(explicit bool) {
 		}
 		return
 	}
-	shots, err := publish.SaveUnfinished(u.stateDir, d)
-	if err != nil {
+	if err := publish.SaveUnfinished(u.stateDir, d); err != nil {
 		log.Print("ui: save draft: ", err)
 		if explicit {
 			u.showError(i18n.G("Couldn't Save Draft"), err.Error())
@@ -187,8 +182,6 @@ func (u *ui) saveCompose(explicit bool) {
 		return
 	}
 	u.draftID = id
-	u.shots = shots // the draft's copies outlive the originals and any earlier draft they came from
-	u.syncShots()
 	log.Printf("ui: saved unfinished report %s", id)
 	if explicit {
 		u.refreshDrafts()
@@ -210,17 +203,6 @@ func (u *ui) discardSavedCompose() {
 func (u *ui) detachCompose(id string) {
 	if id != "" && id == u.draftID {
 		u.draftID, u.detachedDraft = "", id
-	}
-}
-
-// dropDraftShots removes Compose screenshots that were copies inside deleted draft id.
-func (u *ui) dropDraftShots(id string) {
-	n := len(u.shots)
-	u.shots = slices.DeleteFunc(u.shots, func(p string) bool {
-		return strings.HasPrefix(p, filepath.Join(u.stateDir, id)+string(filepath.Separator))
-	})
-	if len(u.shots) != n {
-		u.syncShots()
 	}
 }
 
@@ -261,8 +243,6 @@ func (u *ui) restoreCompose(d publish.Draft, id string) {
 		}
 	}
 	u.repo.SetSelected(uint32(idx))
-	u.shots = f.Shots
-	u.syncShots()
 	u.draftID = id
 	log.Printf("ui: reopened unfinished report %s", id)
 	u.openCompose(f.Mode)
@@ -315,7 +295,6 @@ func (u *ui) buildDrafts() {
 			if err := publish.Discard(u.stateDir, id); err != nil {
 				u.showError(i18n.G("Couldn't Discard Draft"), err.Error())
 			}
-			u.dropDraftShots(id)
 		}
 		if id == u.detachedDraft {
 			u.detachedDraft = ""

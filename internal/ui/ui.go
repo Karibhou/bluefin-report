@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -143,11 +142,7 @@ type ui struct {
 	descGroup   *adw.PreferencesGroup
 	reviewBtn   *gtk.Button
 	refErr      *gtk.Label
-	shots       []string // screenshot paths chosen on Compose
 	descView    *gtk.TextView
-	addShot     *adw.ButtonRow // last row of shotList
-	shotList    *gtk.ListBox
-	shotDialog  *gtk.FileDialog
 
 	// review
 	payload       privacy.Payload
@@ -163,7 +158,6 @@ type ui struct {
 	consentReport *adw.SwitchRow
 	publishBtn    *gtk.Button
 	saveDialog    *gtk.FileDialog
-	shotsGroup    *adw.PreferencesGroup
 	consentGroup  *adw.PreferencesGroup
 
 	// done
@@ -324,10 +318,6 @@ func (u *ui) activate() {
 		u.refreshDrafts()
 		u.addToast(t)
 		u.undoToast = t
-	})
-	stringAction("shot-remove", func(path string) {
-		u.shots = slices.DeleteFunc(u.shots, func(p string) bool { return p == path })
-		u.syncShots()
 	})
 	quit := gio.NewSimpleAction("quit", nil)
 	// Close, not Quit: close-request saves the window size and runs pending discards.

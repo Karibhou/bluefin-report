@@ -33,8 +33,6 @@ func TestAccountSwitchKeepsUncertainRecovery(t *testing.T) {
 		d := draft
 		d.ReportID = "account-recovery"
 		if gist {
-			f.fail["artifact create"] = true
-			f.errs = map[string]string{"artifact create": "HTTP 403"}
 			f.fail["gist create"] = true
 		} else {
 			f.fail["issue create"] = true
@@ -66,7 +64,11 @@ func TestAccountSwitchKeepsUncertainRecovery(t *testing.T) {
 		if _, err := Resume(context.Background(), f.exec, dir, d.ReportID); err != nil {
 			t.Fatal(err)
 		}
-		if f.count(create) != 0 || f.count("gist create") != 0 {
+		wantGists := 1
+		if gist {
+			wantGists = 0
+		}
+		if f.count(create) != 0 || f.count("gist create") != wantGists || f.count("issue artifact") != 0 {
 			t.Fatal("recovery duplicated an accepted write", f.calls)
 		}
 		s, err = load(filepath.Join(dir, d.ReportID, "state.json"))
@@ -102,7 +104,7 @@ func TestEmptyAuthenticatedAccountRefused(t *testing.T) {
 	}
 }
 
-func TestUpdateResumeArtifactAndComment(t *testing.T) {
+func TestUpdateResumeGistAndComment(t *testing.T) {
 	if NewIssue != 0 || Confirm != 1 || Update != 2 {
 		t.Fatal("saved mode values changed")
 	}
@@ -110,18 +112,18 @@ func TestUpdateResumeArtifactAndComment(t *testing.T) {
 	d := draft
 	d.Mode, d.IssueRef, d.ReportID = Update, "#3", "update-report"
 	f.out["api issues"] = "ME\n" // the signed-in account opened the issue
-	f.fail["artifact create"] = true
+	f.fail["gist create"] = true
 	if _, err := Submit(context.Background(), f.exec, dir, d); err == nil {
-		t.Fatal("expected interrupted artifact upload")
+		t.Fatal("expected interrupted gist upload")
 	}
-	f.fail["artifact create"] = false
-	f.out["artifact list"] = "systemd-report-update-report.json\n"
+	f.fail["gist create"] = false
+	f.out["api gists"] = "https://gist.github.com/abc\n"
 	f.fail["issue comment"] = true
 	if _, err := Resume(context.Background(), f.exec, dir, d.ReportID); err == nil {
 		t.Fatal("expected interrupted comment")
 	}
 	body := f.in("issue comment")
-	if !strings.Contains(body, "<!-- bluefin-report-update -->") || strings.Contains(body, "bluefin-report-confirm") || !strings.Contains(body, "systemd-report-update-report.json") {
+	if !strings.Contains(body, "<!-- bluefin-report-update -->") || strings.Contains(body, "bluefin-report-confirm") || !strings.Contains(body, "Full report: https://gist.github.com/abc") {
 		t.Fatal(body)
 	}
 	f.fail["issue comment"] = false
@@ -129,7 +131,7 @@ func TestUpdateResumeArtifactAndComment(t *testing.T) {
 	if _, err := Resume(context.Background(), f.exec, dir, d.ReportID); err != nil {
 		t.Fatal(err)
 	}
-	if f.count(create) != 0 || f.count("gist create") != 0 || f.count("issue artifact create") != 1 || f.count("issue comment") != 1 {
+	if f.count(create) != 0 || f.count("gist create") != 1 || f.count("issue artifact") != 0 || f.count("issue comment") != 1 {
 		t.Fatal("update duplicated writes", f.calls)
 	}
 	if p, err := Pending(dir); err != nil || len(p) != 0 {
@@ -168,5 +170,21 @@ func TestUnknownPublishModeRefused(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatal("unknown mode caused remote work", f.calls)
+	}
+}
+
+func TestNeverUsesArtifacts(t *testing.T) {
+	f, dir := newFake(), t.TempDir()
+	d := draft
+	d.ReportID = NewReportID()
+	r, err := Submit(context.Background(), f.exec, dir, d)
+	if err != nil || r.IssueURL == "" || r.GistURL != "https://gist.github.com/abc" {
+		t.Fatalf("err=%v r=%+v", err, r)
+	}
+	if p, err := Pending(dir); err != nil || len(p) != 0 {
+		t.Fatalf("pending=%v err=%v", p, err)
+	}
+	if f.count("issue artifact") != 0 || f.count("gist create --public") != 1 || f.count("issue comment") != 1 {
+		t.Fatalf("unexpected calls: %v", f.calls)
 	}
 }
