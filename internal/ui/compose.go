@@ -287,7 +287,7 @@ func (u *ui) buildReview() {
 	u.consentIssue = adw.NewSwitchRow()
 	u.consentIssue.SetTitle(i18n.G("I understand the issue text will be public"))
 	u.consentReport = adw.NewSwitchRow()
-	u.consentReport.SetTitle(i18n.G("I understand the full report will be attached publicly to the issue"))
+	u.consentReport.SetTitle(i18n.G("I understand the full report will be posted as a public gist linked from the issue"))
 	u.consentReport.SetSubtitle(i18n.G("Anyone who can see the issue can read it"))
 	sync := hold(func(gobject.Object, uintptr) { u.syncPublish() })
 	u.consentIssue.ConnectNotify(sync)

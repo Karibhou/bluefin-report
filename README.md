@@ -3,7 +3,7 @@
 A GTK4/Libadwaita app that turns a [`systemd-report`](https://www.freedesktop.org/software/systemd/man/latest/systemd-report.html)
 snapshot into a reviewed, privacy-scrubbed GitHub issue. You see exactly what
 leaves the machine before anything is sent; it is published with your own `gh`
-login as an issue in the right repository (defaulting to your Bluefin image, with options for ISO / Installer, Compass, Control Center, and the HPLIP, Gutenprint, Ghostscript, and PS printer apps), with the full report attached.
+login as an issue in the right repository (defaulting to your Bluefin image, with options for ISO / Installer, Compass, Control Center, and the HPLIP, Gutenprint, Ghostscript, and PS printer apps), with the full report posted as a public gist linked from the issue.
 
 ## Screenshots
 
@@ -48,7 +48,7 @@ search result explains how to recover; an empty collection is shown separately.
 Overview leads with Report a Problem. Under Already Reported?, Confirm Existing
 Issue adds your report to someone else's issue, and Update Your Issue lets the
 person who opened an issue post an updated reviewed report to it, for example
-after rebooting, with its own artifact and comment.
+after rebooting, with its own report gist and comment.
 When Overview shows a problem, Get Help Fixing This copies a short summary
 (image plus failed-unit and warning counts, no unit names) and runs
 `chairlift --ask-bluefin`; Control Center opens its assistant or walks through its setup.
@@ -79,23 +79,21 @@ When Overview shows a problem, Get Help Fixing This copies a short summary
   GNOME Shell version.
 - Sent byte-for-byte as shown in Review; editing anything withdraws consent.
   An unfinished report can be retried under the same ID only with its unchanged
-  reviewed draft (including its report, area, and screenshots). Resume from Drafts
+  reviewed draft (including its report and area). Resume from Drafts
   publishes that unchanged saved version; start a new report to publish edits instead.
   A draft whose files were changed on disk after Review is refused, not published.
   Unreadable or corrupt saved state is not overwritten, and the other drafts are still listed.
-- The full report is attached publicly to the issue as `systemd-report.json`
-  (an issue artifact): anyone who can see the issue can read it. Only if GitHub
-  refuses artifacts does it fall back to a secret gist linked in an issue comment.
-- Screenshots (png, jpg, jpeg, gif; up to 10, 10 MiB each) are re-encoded to strip
-  metadata, but their visible content is not scrubbed and is public. They are uploaded
-  to the issue as one artifact, `screenshots.md` (Confirm: `screenshots-<reportID>.md`,
-  next to your report `systemd-report-<reportID>.json`). Only if GitHub refuses artifacts
-  do they go in an issue comment instead. They are copied into the draft until published.
+- The full report is posted as a public gist (`systemd-report.json`; Confirm and
+  Update: `systemd-report-<reportID>.json`) under your GitHub account, and linked
+  from the issue in a comment: anyone who can see the issue can read it.
+- Screenshots are not uploaded. Drafts reviewed with screenshots by 26.12.1 or
+  earlier are refused on Resume rather than published without them; drafts
+  reviewed without screenshots resume normally.
 - Raw snapshots stay in memory. Drafts are kept under
   `$XDG_STATE_HOME/bluefin-report/drafts/` (mode 0700/0600): a reviewed draft keeps
   the reviewed payload; an unfinished one (saved with Ctrl+S, or automatically when
-  the window closes) keeps the unreviewed title, description, steps, queue, area and
-  screenshot copies, but no system report. Resume reopens an unfinished draft in
+  the window closes) keeps the unreviewed title, description, steps, queue and
+  area, but no system report. Resume reopens an unfinished draft in
   Compose; it must be reviewed before it can be published. `--dry-run` never saves
   unfinished drafts. Discarding a
   draft can be undone from its toast; its files are deleted only when the toast

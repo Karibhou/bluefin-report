@@ -271,7 +271,7 @@ func Resume(ctx context.Context, gh Exec, stateDir, reportID string) (Result, er
 		if err != nil {
 			return Result{}, fmt.Errorf("report %s: saved draft is damaged (%v); %w", reportID, err, ErrDraftChanged)
 		}
-		if got != s.Digest {
+		if got != s.Digest && !matchesScreenshotsEraDigest(s.Draft, s.Digest) {
 			return Result{}, fmt.Errorf("report %s was changed on disk after review; %w", reportID, ErrDraftChanged)
 		}
 	}
@@ -331,8 +331,10 @@ func Pending(stateDir string) ([]Saved, error) {
 }
 
 // digest hashes everything Review showed: the draft fields.
-func digest(d Draft) (string, error) {
-	b, err := json.Marshal(d)
+func digest(d Draft) (string, error) { return digestJSON(d) }
+
+func digestJSON(v any) (string, error) {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return "", err
 	}
@@ -340,6 +342,22 @@ func digest(d Draft) (string, error) {
 	fmt.Fprintf(h, "%d:", len(b))
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// matchesScreenshotsEraDigest reports whether want is the digest 26.12.1 and earlier gave d, when
+// Draft still ended in a Screenshots list. Only a draft reviewed with no screenshots can match:
+// one that had them would now publish without them, which is not what Review showed.
+func matchesScreenshotsEraDigest(d Draft, want string) bool {
+	for _, shots := range [][]string{nil, {}} { // marshalled as null and [] respectively
+		got, err := digestJSON(struct {
+			Draft
+			Screenshots []string
+		}{d, shots})
+		if err == nil && got == want {
+			return true
+		}
+	}
+	return false
 }
 
 func save(dir string, s *Saved) error {

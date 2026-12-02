@@ -3,6 +3,8 @@ package publish
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -802,6 +804,40 @@ func TestResumeRefusesDraftEditedOnDisk(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(state); !bytes.Equal(before, after) {
 		t.Fatalf("edited draft was overwritten")
+	}
+}
+
+// Drafts reviewed by 26.12.1, whose Draft still ended in Screenshots, must resume without
+// screenshots and must not be mistaken for drafts edited on disk.
+func TestResumeDraftSavedBeforeScreenshotsRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		shots string
+		ok    bool
+	}{{"null", true}, {"[]", true}, {`["/tmp/drafts/x/screenshots/a.png"]`, false}} {
+		f, dir := newFake(), t.TempDir()
+		d := draft
+		d.ReportID = NewReportID()
+		cur, _ := json.Marshal(d)
+		old := fmt.Appendf(cur[:len(cur)-1:len(cur)-1], `,"Screenshots":%s}`, tc.shots) // the 26.12.1 shape
+		sum := sha256.Sum256(fmt.Appendf(nil, "%d:%s", len(old), old))
+		state := fmt.Appendf(nil, `{"ReportID":%q,"Account":"me","Stage":"Reviewed","Draft":%s,"Digest":%q}`, d.ReportID, old, hex.EncodeToString(sum[:]))
+		os.MkdirAll(filepath.Join(dir, d.ReportID), 0o700)
+		if err := os.WriteFile(filepath.Join(dir, d.ReportID, "state.json"), state, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := Resume(context.Background(), f.exec, dir, d.ReportID)
+		if !tc.ok {
+			if !errors.Is(err, ErrDraftChanged) || len(f.calls) != 0 {
+				t.Fatalf("screenshots %s: reviewed screenshots must not be dropped silently: err=%v calls=%v", tc.shots, err, f.calls)
+			}
+			continue
+		}
+		if err != nil || r.IssueURL == "" || f.count(create) != 1 {
+			t.Fatalf("screenshots %s: err=%v r=%v calls=%v", tc.shots, err, r, f.calls)
+		}
+		if p, _ := Pending(dir); len(p) != 0 {
+			t.Fatalf("screenshots %s: still pending: %v", tc.shots, p)
+		}
 	}
 }
 
